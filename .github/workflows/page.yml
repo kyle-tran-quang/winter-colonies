@@ -1,0 +1,58 @@
+name: page
+
+# Serves the static page and checks that it boots in headless Chrome.
+# No build step: the app is plain ES modules, so the workflow only serves the repo root.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: page-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  smoke:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Install Playwright (outside the repo, no project dependency)
+        working-directory: ${{ runner.temp }}
+        run: |
+          npm init -y >/dev/null
+          npm install --no-audit --no-fund playwright@1
+          npx playwright install --with-deps chromium
+
+      - name: Serve the page
+        run: |
+          python3 -m http.server 8731 --bind 127.0.0.1 > "$RUNNER_TEMP/server.log" 2>&1 &
+          for i in $(seq 1 30); do
+            curl -fsS http://127.0.0.1:8731/ >/dev/null && exit 0
+            sleep 1
+          done
+          echo "server did not start"; cat "$RUNNER_TEMP/server.log"; exit 1
+
+      - name: Load the page in headless Chrome
+        # ES modules ignore NODE_PATH, so the script runs from the directory that holds node_modules.
+        run: |
+          cp .github/scripts/smoke.mjs "$RUNNER_TEMP/smoke.mjs"
+          cd "$RUNNER_TEMP" && node smoke.mjs http://127.0.0.1:8731 "$RUNNER_TEMP/smoke.png"
+
+      - name: Upload screenshot
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: page-screenshot
+          path: ${{ runner.temp }}/smoke.png
+          if-no-files-found: warn
