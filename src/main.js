@@ -56,6 +56,7 @@ async function boot() {
   // screenshots (SwiftShader, ~4 fps) show the true image instead of a half-res fallback.
   const pinned = q.has('quality') ? Math.min(1, Math.max(0.25, parseFloat(q.get('quality')) || 1)) : null;
   if (pinned) ctx.quality = pinned;
+  let lite = false;          // governor's last-resort mode; declared here because __wc (polled during boot) reads it
   window.__ctx = ctx;
   window.__wc = () => ({
     status: feed.status, day: +model.day.toFixed(3), sunEl: +model.sunPos.elevation.toFixed(1),
@@ -147,7 +148,7 @@ async function boot() {
   // as a ceiling, and wait twice as long before trying again. So a borderline device settles instead of flapping.
   const BASE_FRAME_MS = 11, LITE_FRAME_MS = 30;
   const SLOW_MS = 22, LITE_SLOW_MS = 45, FAST_MS = 18.5, WINDOW_S = 0.6;
-  let minFrameMs = BASE_FRAME_MS, lite = false, ceil = 1;
+  let minFrameMs = BASE_FRAME_MS, ceil = 1;
   let last = performance.now(), wT = 0, wN = 0, wBad = false, skipWindows = 3;   // skip: shader compile, atlas bake
   let calm = 0, upNeed = 16, probe = null, probeWatch = 0, slowAtFloor = 0;
   const gov = window.__gov = { avg: 0, windows: 0, changes: [] };
