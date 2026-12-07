@@ -75,6 +75,7 @@ export default function create(ctx) {
   const MV = F(), PRES = F(), FB = F(), RHOM = F();   // moth visibility draw, presence, form blend, moth halo radius
 
   let n = 0;                               // active organisms
+  let seenQ = ctx.quality;                 // last ctx.quality the count was computed for
   let lay = null;                          // layout snapshot for resize remapping
   let lampCount = 0;
   const lastEmitSt = new Float32Array(6).fill(-9);
@@ -128,9 +129,9 @@ export default function create(ctx) {
 
   function wantCount() {
     const { w, h } = ctx.view;
-    const q = clamp(ctx.quality ?? 1, 0.5, 1);
-    // Deliberately sparse: the colonies are the subject, the fauna is an accent.
-    return Math.round(clamp(w * h / 5200, 200, 560) * mix(0.75, 1, (q - 0.5) / 0.5));
+    const q = clamp(ctx.quality ?? 1, 0.4, 1);
+    // Deliberately sparse: the colonies are the subject, the fauna is an accent. Fewer on a struggling device.
+    return Math.round(clamp(w * h / 5200, 200, 560) * mix(0.6, 1, (q - 0.4) / 0.6));
   }
 
   function remap(layout) {
@@ -234,6 +235,7 @@ export default function create(ctx) {
     if (!lay) return;
     dt = Math.min(dt, 0.1);
     if (dbg === 'sheet') return;
+    if (ctx.quality !== seenQ) { seenQ = ctx.quality; n = wantCount(); }   // the governor changed the resolution
     const reduced = !!ctx.reduced;
     const mdt = dt * (reduced ? 0.5 : 1);
     const t = ctx.time;

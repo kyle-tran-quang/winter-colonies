@@ -59,16 +59,49 @@ async function boot() {
   window.__ctx = ctx;
   window.__wc = () => ({
     status: feed.status, day: +model.day.toFixed(3), sunEl: +model.sunPos.elevation.toFixed(1),
-    q: ctx.quality, mods: Object.keys(ctx.mod),
+    q: ctx.quality, lite, mods: Object.keys(ctx.mod),
     st: model.stations.map((s, i) => `${STATIONS[i].id}: sun ${s.sun.toFixed(2)} cloud ${s.cloud.toFixed(2)} ${s.temp.toFixed(1)}°`),
   });
 
-  function resize() {
-    const dpr = Math.min(window.devicePixelRatio || 1, 2) * ctx.quality;
+  // ── Starting resolution ────────────────────────────────────────────────────────────────────────────────────
+  // The field is one full-screen fragment shader, so cost is ~proportional to pixels. The governor below finds the
+  // right scale by itself, but starting at 1.0 on a weak device means the first seconds are a slideshow. So: start
+  // from a pixel budget implied by what the browser tells us (cores, memory, software renderer), or from the scale
+  // this browser settled on last time. All hints are advisory; the governor has the last word.
+  const Q_FLOOR = 0.4;
+  const baseDpr = Math.min(window.devicePixelRatio || 1, 2);
+  const softwareGL = (() => {
+    try {
+      const x = gl.getExtension('WEBGL_debug_renderer_info');
+      return !!x && /swiftshader|llvmpipe|softpipe|software|basic render/i.test(String(gl.getParameter(x.UNMASKED_RENDERER_WEBGL)));
+    } catch { return false; }
+  })();
+  const lowEnd = softwareGL || (navigator.hardwareConcurrency || 8) <= 4 || (navigator.deviceMemory || 8) <= 4;
+  const store = { get() { try { return parseFloat(localStorage.getItem('wc.q')); } catch { return NaN; } },
+                  set(v) { try { localStorage.setItem('wc.q', v.toFixed(3)); } catch { /* private mode */ } } };
+  if (!pinned) {
+    const saved = store.get();
+    if (saved >= Q_FLOOR && saved <= 1) ctx.quality = saved;
+    else {
+      const budget = softwareGL ? 0.45e6 : lowEnd ? 1.3e6 : Infinity;      // device pixels
+      const px = window.innerWidth * window.innerHeight * baseDpr * baseDpr;
+      ctx.quality = Math.min(1, Math.max(Q_FLOOR, Math.sqrt(budget / px)));
+    }
+  }
+
+  // Sets the drawing-buffer size from ctx.quality. Cheap: no layout work. Modules read view.dpr every frame, and
+  // the field cache reallocates itself when pw/ph change, so a pure scale change needs nothing else.
+  function setBuffer() {
+    const dpr = baseDpr * ctx.quality;
     const w = window.innerWidth, h = window.innerHeight;
     ctx.view = { w, h, dpr, pw: Math.round(w * dpr), ph: Math.round(h * dpr) };
     canvas.width = ctx.view.pw; canvas.height = ctx.view.ph;
-    ctx.layout = computeLayout(w, h);
+  }
+  // Full resize (window changed): also rebuilds the layout and lets modules re-place things. That includes the
+  // flora placement search and the swarm remap, which is a visible hitch, so the governor never calls this.
+  function resize() {
+    setBuffer();
+    ctx.layout = computeLayout(ctx.view.w, ctx.view.h);
     for (const m of Object.values(ctx.mod)) m.resize?.(ctx);
   }
   window.addEventListener('resize', resize);
@@ -98,18 +131,76 @@ async function boot() {
 
   feed.start();
 
-  // Frame loop with a simple adaptive-resolution governor.
+  // Frame loop with an adaptive-resolution governor.
   //
   // Frame pacing: this piece moves at breathing speed, so it gains nothing from 120 fps and the field shader
-  // is a full-screen pass. A display refresh tick that arrives less than MIN_FRAME_MS after the last drawn
+  // is a full-screen pass. A display refresh tick that arrives less than minFrameMs after the last drawn
   // frame is skipped outright (no update, no render): 120 Hz draws every second tick (60 fps), 144 Hz about
   // 72 fps, and 60 or 90 Hz displays are untouched. `last` is only advanced on a drawn frame, so dt is the true
   // time since the last draw and every module's simulation keeps running at real-time speed.
-  const MIN_FRAME_MS = 11;
-  let last = performance.now(), slow = 0, fast = 0;
+  //
+  // Governor. Frames are averaged over ~0.6 s windows (a single long frame, such as a field-cache refresh, means
+  // nothing; the mean is what the viewer sees). A slow window lowers the scale in proportion to how far over
+  // budget it was (cost ~ pixels, so scale ~ sqrt of the time ratio), down to Q_FLOOR. If it is still slow at the
+  // floor, "lite" mode caps the piece at ~30 fps and refreshes the cached field less often. Going back up is a
+  // probe: after a calm stretch, try one step up; if the very next windows are slow, undo it, remember that scale
+  // as a ceiling, and wait twice as long before trying again. So a borderline device settles instead of flapping.
+  const BASE_FRAME_MS = 11, LITE_FRAME_MS = 30;
+  const SLOW_MS = 22, LITE_SLOW_MS = 45, FAST_MS = 18.5, WINDOW_S = 0.6;
+  let minFrameMs = BASE_FRAME_MS, lite = false, ceil = 1;
+  let last = performance.now(), wT = 0, wN = 0, wBad = false, skipWindows = 3;   // skip: shader compile, atlas bake
+  let calm = 0, upNeed = 16, probe = null, probeWatch = 0, slowAtFloor = 0;
+  const gov = window.__gov = { avg: 0, windows: 0, changes: [] };
+  const restPeriod0 = fieldCache ? fieldCache.restPeriod : 0;
+
+  function applyLite(on) {
+    lite = on; minFrameMs = on ? LITE_FRAME_MS : BASE_FRAME_MS;
+    if (fieldCache) fieldCache.restPeriod = on ? Math.max(restPeriod0, 0.15) : restPeriod0;
+  }
+  function setQuality(q) {
+    ctx.quality = Math.min(1, Math.max(Q_FLOOR, q));
+    setBuffer(); skipWindows = 1;
+    store.set(Math.min(ctx.quality, ceil));
+  }
+  function govern(avg) {
+    gov.avg = avg; gov.windows++;
+    const slowMs = lite ? LITE_SLOW_MS : SLOW_MS;
+
+    if (avg > slowMs) {
+      calm = 0;
+      if (probe) {                                   // the probe made things worse: undo it and back off
+        ceil = probe.q; upNeed = Math.min(256, upNeed * 2);
+        applyLite(probe.lite); setQuality(probe.q); probe = null;
+        gov.changes.push(['undo', +ctx.quality.toFixed(3), lite]);
+        return;
+      }
+      if (ctx.quality > Q_FLOOR + 1e-3) {
+        slowAtFloor = 0;
+        ceil = Math.min(ceil, ctx.quality - 0.05); upNeed = Math.min(256, upNeed * 2);   // this scale was too much
+        setQuality(ctx.quality * Math.min(0.92, Math.max(0.7, Math.sqrt(16.7 / avg))));
+        gov.changes.push(['down', +ctx.quality.toFixed(3), lite]);
+      } else if (!lite && ++slowAtFloor >= 3) {
+        applyLite(true); skipWindows = 1; slowAtFloor = 0;
+        gov.changes.push(['lite', +ctx.quality.toFixed(3), lite]);
+      }
+      return;
+    }
+
+    if (probe && ++probeWatch >= 4) { probe = null; upNeed = Math.max(16, upNeed >> 1); }   // the probe held
+    const headroom = lite || ctx.quality < Math.min(1, ceil) - 1e-3;      // anything left to win back?
+    if (headroom && avg < (lite ? slowMs : FAST_MS)) calm++; else calm = 0;
+    if (calm >= upNeed && !probe) {
+      calm = 0; probe = { q: ctx.quality, lite }; probeWatch = 0;
+      if (lite) applyLite(false); else setQuality(Math.min(ceil, ctx.quality + 0.1));
+      skipWindows = 1;
+      gov.changes.push(['up', +ctx.quality.toFixed(3), lite]);
+    }
+  }
+
   function frame(now) {
-    if (now - last < MIN_FRAME_MS) { requestAnimationFrame(frame); return; }
-    const dt = Math.min(0.1, (now - last) / 1000); last = now;
+    if (now - last < minFrameMs) { requestAnimationFrame(frame); return; }
+    const raw = (now - last) / 1000;          // true time since the last drawn frame (the governor needs it unclamped)
+    const dt = Math.min(0.1, raw); last = now;
     ctx.time += dt;
     model.update(dt);
     for (const m of Object.values(ctx.mod)) m.update?.(ctx, dt);
@@ -121,12 +212,17 @@ async function boot() {
       if (fieldCache && m === ctx.mod.field) fieldCache.render(ctx, m); else m.render?.(ctx);
     }
 
-    // governor: sustained >24 ms frames step quality down; sustained <12 ms step it back up
-    const ms = dt * 1000;
-    if (ms > 24) { slow++; fast = 0; } else if (ms < 12) { fast++; slow = 0; } else { slow = fast = 0; }
-    if (pinned) { slow = fast = 0; }
-    if (slow > 40 && ctx.quality > 0.5) { ctx.quality = Math.max(0.5, ctx.quality - 0.125); slow = 0; resize(); }
-    if (fast > 600 && ctx.quality < 1) { ctx.quality = Math.min(1, ctx.quality + 0.125); fast = 0; resize(); }
+    if (!pinned) {
+      // dt is clamped to 0.1 s for the simulation, but a slow GPU really does produce 150-400 ms frames and those
+      // are exactly what must be measured. Only a multi-second gap (hidden tab, debugger, sleep) is not its fault.
+      if (raw > 2) wBad = true;
+      wT += Math.min(raw, 2); wN++;
+      if (wT >= WINDOW_S) {
+        if (wBad || skipWindows > 0) { if (skipWindows > 0 && !wBad) skipWindows--; }
+        else govern(wT / wN * 1000);
+        wT = 0; wN = 0; wBad = false;
+      }
+    }
 
     requestAnimationFrame(frame);
   }

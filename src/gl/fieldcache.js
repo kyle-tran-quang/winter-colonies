@@ -32,7 +32,7 @@ void main() { o = texelFetch(uTex, ivec2(gl_FragCoord.xy), 0); }`;
 
 export function createFieldCache(ctx, opts = {}) {
   const { gl } = ctx;
-  const period = opts.period != null ? opts.period : REST_PERIOD;
+  let period = opts.period != null ? opts.period : REST_PERIOD;   // main.js raises it on slow devices (see `restPeriod`)
   const prog = createProgram(gl, FULLSCREEN_VS, BLIT_FS, 'fieldcache');
 
   let tex = null, fbo = null, w = 0, h = 0;
@@ -102,6 +102,9 @@ export function createFieldCache(ctx, opts = {}) {
 
   return {
     stats,
+    // Seconds between rest-state refreshes. On a slow GPU every refresh is a long frame, so fewer of them is smoother.
+    get restPeriod() { return period; },
+    set restPeriod(s) { period = Math.max(0, s); },
     /** Draws the field module's output for this frame. `field` is the loaded field module instance. */
     render(ctx, field) {
       if (broken || !ctx.layout || gl.isContextLost()) { field.render(ctx); return; }

@@ -66,5 +66,12 @@ Sparse on purpose. Moths are never drawn (their alpha is zero unless a butterfly
 - **Flora cost.** Measured with a pixel read-back (`gl.finish` returns instantly under SwiftShader and reports 0 ms): about 32 ms against the field's 243 ms, so ~13% of the field. The shadow march was the cost: 33 shape evaluations per pixel was 119 ms. It now skips pixels under the plant and uses 6 jittered taps. Do not raise the step count without re-measuring.
 - **Flora scale.** Judge any flora change in the full frame, not only `?flora=sheet`. The sheet draws each plant ~10x larger than the piece does; Mycena glow looked fine on the sheet and was invisible in the real scene.
 
+## Resolution governor (`main.js`)
+Low-end devices: the field is one full-screen shader, so cost tracks pixels. `ctx.quality` (0.4 to 1) scales the drawing buffer. It **starts** from a pixel budget (software GL, <=4 cores or <=4 GB get a smaller one) or from the scale saved in `localStorage['wc.q']`, then the governor averages ~0.6 s windows, steps down in proportion to how far over budget it is, and below the floor enters "lite" (30 fps cap, field cache refreshes every 150 ms). Going up is a probe with exponential back-off and a remembered ceiling, so a borderline device settles instead of flapping. Notes:
+- The governor reads the **unclamped** frame time; `dt` is clamped to 0.1 s for the simulation, which hid every slow frame from the old governor (and it could never step back up).
+- A quality step calls `setBuffer()` only. Do not call `resize()` from it: that rebuilds the layout and re-runs flora placement.
+- `?quality=N` pins the scale and disables the governor (screenshots). `window.__gov` holds the average and the change log.
+- Not verified: behaviour on a real weak GPU or phone; only SwiftShader.
+
 ## Not verified (as of the last session)
 Real-GPU frame rate, sound by ear, motion feel, Safari/iOS, real touch hardware. Flora on a real GPU; the flowers' real-time open/close speed (only checked with the fast simulator easing); touch with the flora layer.
